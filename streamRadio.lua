@@ -1,11 +1,13 @@
 -- Import the DFPWM module
 local dfpwm = require("cc.audio.dfpwm")
 
-local speaker = peripheral.find("speaker")
-if not speaker then
+-- Find ALL connected speakers (adjacent or on the wired modem network)
+local speakers = { peripheral.find("speaker") }
+if #speakers == 0 then
     print("Speaker not found.")
     return
 end
+print("Found " .. #speakers .. " speaker(s).")
 
 -- Get command-line arguments
 local args = {...}
@@ -19,7 +21,7 @@ end
 local stream_url = args[1]
 
 -- Use provided server_ip:port or default to localhost:8765
-local server_ip_port = args[2] or "localhost:8765"
+local server_ip_port = args[2] or "127.0.0.1:8765"
 local url = "ws://" .. server_ip_port
 
 -- Connect to the server
@@ -44,21 +46,30 @@ local decoder = dfpwm.make_decoder()
 -- Variable to control the main loop
 local running = true
 
+-- Play one decoded buffer on every speaker at the same time
+local function playOnAll(decoded)
+    local fns = {}
+    for _, spk in ipairs(speakers) do
+        fns[#fns + 1] = function()
+            while not spk.playAudio(decoded) do
+                os.pullEvent("speaker_audio_empty")
+            end
+        end
+    end
+    parallel.waitForAll(table.unpack(fns))
+end
+
 -- Function to play audio from the buffer
 local function playAudio()
     while running do
         if #audioBuffer > 0 then
             local data = table.remove(audioBuffer, 1)
-            -- Decode the DFPWM data
+            -- Decode the DFPWM data once (shared by all speakers)
             local success, decoded_or_error = pcall(decoder, data)
             if success then
                 local decoded = decoded_or_error
-                -- Play the decoded audio
-                local play_success, play_err = pcall(function()
-                    while not speaker.playAudio(decoded) do
-                        os.pullEvent("speaker_audio_empty")
-                    end
-                end)
+                -- Play the decoded audio on all speakers
+                local play_success, play_err = pcall(playOnAll, decoded)
                 if not play_success then
                     print("Error playing audio:", play_err)
                 end
@@ -93,22 +104,18 @@ local function receiveAudio()
     end
 end
 
--- Function to handle termination (Ctrl + T)
-local function handleTerminate()
-    os.pullEvent("terminate")
-    print("Terminating...")
-    running = false
-    -- Close the WebSocket connection
-    if ws then
-        ws.close()
-    end
-end
-
 print("Starting audio playback...")
-parallel.waitForAny(playAudio, receiveAudio, handleTerminate)
+
+-- pcall so Ctrl+T (which throws "Terminated") doesn't skip the cleanup below
+local ok, runErr = pcall(parallel.waitForAny, playAudio, receiveAudio)
+running = false
+
+-- Always close the websocket so the server stops ffmpeg
+pcall(ws.close)
+
+-- Stop any audio still queued on the speakers
+for _, spk in ipairs(speakers) do
+    pcall(spk.stop)
+end
 
 print("Audio playback ended.")
--- Ensure the WebSocket is closed
-if ws and not ws.isClosed() then
-    ws.close()
-end
